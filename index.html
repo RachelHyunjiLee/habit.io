@@ -679,15 +679,65 @@ let S={
 
 function lsLoad(){try{const r=localStorage.getItem('hn-v5');if(r){const p=JSON.parse(r);Object.assign(S,p);}}catch(e){}
   if(!S.covers)S.covers={};
+  // Always open on the current month/year, regardless of what was last viewed
+  S.year=NOW.getFullYear();
+  S.month=NOW.getMonth();
 }
 function lsSave(){try{localStorage.setItem('hn-v5',JSON.stringify(S));}catch(e){}}
 
 /* ═══════════ FIREBASE ═══════════ */
 let DB=null,authUser=null,fbReady=false;
+// Track which dates' photos changed so we only upload those (keeps each write small)
+let dirtyPhotoKeys=new Set();
+function markPhotoDirty(k){dirtyPhotoKeys.add(k);}
+function markAllPhotosDirty(){Object.keys(S.photos||{}).forEach(k=>dirtyPhotoKeys.add(k));}
+
 function fbInit(cfg){try{if(firebase.apps.length)firebase.apps.forEach(a=>a.delete());firebase.initializeApp(cfg);DB=firebase.database();firebase.auth().setPersistence(firebase.auth.Auth.Persistence.LOCAL).catch(()=>{});firebase.auth().onAuthStateChanged(u=>{authUser=u;renderAuthBar();if(u)fbSync();});fbReady=true;localStorage.setItem('fb-cfg',JSON.stringify(cfg));return true;}catch(e){console.error(e);return false;}}
-function fbSync(){if(!DB||!authUser)return;const ref=DB.ref('users/'+authUser.uid+'/data');ref.once('value').then(s=>{const r=s.val();if(r){S.records=r.records||S.records;S.diary=r.diary||S.diary;S.photos=r.photos||S.photos;S.covers=r.covers||S.covers;if(r.habits&&r.habits.length)S.habits=r.habits;lsSave();renderAll();showToast('☁️ Synced');}else fbPush();});ref.on('value',s=>{const d=s.val();if(!d)return;S.records=d.records||{};S.diary=d.diary||{};S.photos=d.photos||{};S.covers=d.covers||{};if(d.habits&&d.habits.length)S.habits=d.habits;lsSave();renderAll();});}
-function fbPush(){if(!DB||!authUser)return;DB.ref('users/'+authUser.uid+'/data').set({habits:S.habits,records:S.records,diary:S.diary,photos:S.photos,covers:S.covers});}
-function save(){lsSave();if(DB&&authUser)fbPush();}
+
+function applyRemote(d){
+  S.records=d.records||{};S.diary=d.diary||{};S.photos=d.photos||{};S.covers=d.covers||{};
+  if(d.habits&&d.habits.length)S.habits=d.habits;
+  S.updatedAt=d.updatedAt||Date.now();
+  lsSave();renderAll();
+}
+
+function fbSync(){
+  if(!DB||!authUser)return;
+  const ref=DB.ref('users/'+authUser.uid+'/data');
+  ref.once('value').then(s=>{
+    const r=s.val();
+    const localAt=S.updatedAt||0;
+    const remoteAt=(r&&r.updatedAt)||0;
+    if(r&&remoteAt>=localAt){
+      applyRemote(r);showToast('☁️ Synced');
+    }else{
+      // Local is newer (or cloud empty) → local wins, push everything up
+      markAllPhotosDirty();fbPush();
+    }
+  }).catch(()=>showToast('⚠️ Sync read failed'));
+  // Live updates: only apply if remote is genuinely newer (ignores our own echoes)
+  ref.on('value',s=>{
+    const d=s.val();if(!d)return;
+    if((d.updatedAt||0)<=(S.updatedAt||0))return;
+    applyRemote(d);
+  });
+}
+
+function fbPush(){
+  if(!DB||!authUser)return;
+  const base=DB.ref('users/'+authUser.uid+'/data');
+  // 1) Text data (small): habits, records, diary, covers + timestamp — one light write
+  base.update({habits:S.habits,records:S.records,diary:S.diary,covers:S.covers,updatedAt:S.updatedAt||Date.now()})
+    .catch(()=>showToast('⚠️ Sync failed — check connection'));
+  // 2) Photos: upload only changed dates, each date as its own small write
+  Array.from(dirtyPhotoKeys).forEach(k=>{
+    base.child('photos/'+k).set(S.photos[k]||null)
+      .then(()=>dirtyPhotoKeys.delete(k))
+      .catch(()=>showToast('⚠️ Photo sync failed ('+k+') — too large?'));
+  });
+}
+
+function save(){S.updatedAt=Date.now();lsSave();if(DB&&authUser)fbPush();}
 function googleSignIn(){if(!fbReady){showFirebaseModal();return;}firebase.auth().signInWithPopup(new firebase.auth.GoogleAuthProvider()).catch(e=>showToast('Sign-in failed'));}
 function signOut(){if(authUser)firebase.auth().signOut().then(()=>{authUser=null;renderAuthBar();});}
 function renderAuthBar(){const html=authUser?`<img class="auth-avatar" src="${authUser.photoURL||''}" onerror="this.style.display='none'"><span class="auth-name">${authUser.displayName||authUser.email}</span><span class="auth-status">✓ synced</span><div class="sync-dot"></div><button class="auth-btn signout" onclick="signOut()">Sign out</button>`:`<span class="auth-name" style="color:var(--ink4)">Not signed in</span><div class="sync-dot offline"></div><button class="auth-btn" onclick="googleSignIn()">Sign in with Google</button>`;['sb-auth-bar','tb-auth-bar'].forEach(id=>{const el=document.getElementById(id);if(el)el.innerHTML=html;});}
@@ -905,6 +955,7 @@ function reorderMove(key,from,to){
   arr.splice(to,0,moved);
   const newCover=arr.indexOf(coverSrc);
   S.covers[key]=newCover>=0?newCover:0;
+  markPhotoDirty(key);
   save();
 }
 function reorderRemove(k,idx){
@@ -912,6 +963,7 @@ function reorderRemove(k,idx){
   S.photos[k].splice(idx,1);
   if(!S.photos[k].length){delete S.photos[k];delete S.covers[k];}
   else{const nc=S.photos[k].indexOf(coverSrc);S.covers[k]=nc>=0?nc:0;}
+  markPhotoDirty(k);
   save();renderPhotoStrip(k);renderSketch();renderDiaryView();showToast('🗑️ Removed');
 }
 
@@ -1016,6 +1068,7 @@ document.getElementById('photo-file-input').addEventListener('change',function()
   Promise.all(files.map(f=>compressImage(f))).then(urls=>{
     if(!S.photos[key])S.photos[key]=[];
     S.photos[key].push(...urls);
+    markPhotoDirty(key);
     save(); renderPhotoStrip(key); renderSketch(); renderDiaryView();
     const totalKB=urls.reduce((a,u)=>a+approxKB(u),0);
     showToast(`📷 ${urls.length} added · ~${totalKB}KB`);
